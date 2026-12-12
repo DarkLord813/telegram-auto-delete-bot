@@ -49,7 +49,7 @@ DEBUG_MODE = os.getenv("DEBUG_MODE", "true").lower() == "true"
 
 # Self-ping config (keeps Render free tier awake)
 SELF_PING_ENABLED = os.getenv("SELF_PING_ENABLED", "true").lower() == "true"
-SELF_PING_INTERVAL = int(os.getenv("SELF_PING_INTERVAL", "300"))  # 5 minutes
+SELF_PING_INTERVAL = int(os.getenv("SELF_PING_INTERVAL", "240"))  # 4 minutes
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "")  # auto-set by Render
 
 WATCHDOG_INTERVAL = 90
@@ -216,48 +216,54 @@ def run_health_server():
         log.error(f"❌ Health server crashed: {e}")
 
 
+def _resolve_public_url() -> str:
+    """Public URL of this service. Localhost pings do NOT keep Render awake."""
+    url = (RENDER_EXTERNAL_URL or "").strip().rstrip("/")
+    if not url:
+        host = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
+        if host:
+            url = f"https://{host}"
+    return url
+
+
 def _self_ping_loop():
     """
     Internal self-pinger.
-    Hits /ping every SELF_PING_INTERVAL seconds so Render's free tier
-    sees regular inbound traffic and doesn't spin the service down.
+    Hits the PUBLIC /ping URL every SELF_PING_INTERVAL seconds so Render's
+    free tier sees real inbound traffic and doesn't spin the service down.
     """
     global _self_ping_last_error
 
-    # Try a few common URL shapes — Render usually provides RENDER_EXTERNAL_URL
-    base_url = RENDER_EXTERNAL_URL.rstrip("/") if RENDER_EXTERNAL_URL else ""
-    urls_to_try = []
-    if base_url:
-        urls_to_try.append(f"{base_url}/ping")
-    # Fallbacks (used only if RENDER_EXTERNAL_URL isn't set)
-    urls_to_try.append(f"http://localhost:{PORT}/ping")
-    urls_to_try.append(f"http://127.0.0.1:{PORT}/ping")
+    base = _resolve_public_url()
+    if not base:
+        log.error(
+            "❌ No public URL found (RENDER_EXTERNAL_URL / RENDER_EXTERNAL_HOSTNAME). "
+            "Self-ping via localhost does NOT keep Render awake. "
+            "Set RENDER_EXTERNAL_URL=https://<your-app>.onrender.com"
+        )
+        return
 
-    log.info(
-        f"🔁 Self-pinger started (every {SELF_PING_INTERVAL}s). "
-        f"Primary URL: {urls_to_try[0]}"
-    )
+    url = f"{base}/ping"
+    log.info(f"🔁 Self-pinger started: {url} every {SELF_PING_INTERVAL}s")
+    time.sleep(20)  # let Flask come up
 
     while True:
-        time.sleep(SELF_PING_INTERVAL)
-        success = False
-        for url in urls_to_try:
+        ok = False
+        for _ in range(3):
             try:
-                with urllib.request.urlopen(url, timeout=15) as resp:
+                req = urllib.request.Request(url, headers={"User-Agent": "keepalive"})
+                with urllib.request.urlopen(req, timeout=20) as resp:
                     if resp.status == 200:
-                        log.info(f"🏓 Self-ping OK → {url}")
-                        success = True
+                        ok = True
                         _self_ping_last_error = ""
+                        log.info("🏓 Self-ping OK")
                         break
             except Exception as e:
-                last_err = f"{type(e).__name__}: {e}"
-                _self_ping_last_error = last_err
-                log.debug(f"Self-ping failed → {url} ({last_err})")
-        if not success:
-            log.warning(
-                f"⚠️ Self-ping failed on all URLs. "
-                f"Last error: {_self_ping_last_error}"
-            )
+                _self_ping_last_error = f"{type(e).__name__}: {e}"
+                time.sleep(5)
+        if not ok:
+            log.warning(f"⚠️ Self-ping failed: {_self_ping_last_error}")
+        time.sleep(SELF_PING_INTERVAL)
 
 
 def start_keep_alive():
